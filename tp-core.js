@@ -32,17 +32,25 @@ TP.days = function (n) {
 TP.dow0 = function () { return (kst().dow + 6) % 7; };   // 월 0 … 일 6
 
 /* ===== Supabase 연결 ===== */
-function cfg() {
-  var c = window.TEAMPL_SUPABASE;
+function pickCfg(c) {
   if (!c || typeof c !== 'object') return null;
   var url = String(c.url || '').trim().replace(/\/+$/, ''), key = String(c.key || '').trim();
   return /^https:\/\/[^\s\/]+$/.test(url) && key && !/여기에/.test(url + key) ? { url: url, key: key } : null;
 }
+/* 자리·센서·체크인은 url/key 프로젝트, 팀·친구·초대는 team 프로젝트(있으면) */
+function cfg() {
+  var c = window.TEAMPL_SUPABASE, m = pickCfg(c);
+  if (!m) return null;
+  m.team = pickCfg(c.team) || null;
+  return m;
+}
+var TEAM_RPC = /^(tp_hello|team_|friend_|me_info|my_invites|invite_answer)/;
 TP.cfg = cfg;
 TP.on = function () { return !!cfg(); };
-function req(method, path, body, ms) {
+function req(method, path, body, ms, team) {
   var c = cfg();
   if (!c) return Promise.reject(new Error('config.js에 연결 정보가 없어요'));
+  if (team && c.team) c = c.team;
   var ac = window.AbortController ? new AbortController() : null, to = ac ? setTimeout(function () { ac.abort(); }, ms || 15000) : null;
   return fetch(c.url + path, {
     method: method, signal: ac ? ac.signal : undefined,
@@ -57,7 +65,19 @@ function req(method, path, body, ms) {
     });
   }, function (e) { clearTimeout(to); throw e; });
 }
-TP.rpc = function (name, body) { return req('POST', '/rest/v1/rpc/' + name, body || {}); };
+var teamDown = false;
+TP.rpc = function (name, body) {
+  var c = cfg(), toTeam = TEAM_RPC.test(name) && c && c.team && !teamDown;
+  var p = req('POST', '/rest/v1/rpc/' + name, body || {}, undefined, toTeam);
+  if (!toTeam) return p;
+  /* 팀 프로젝트에 함수가 없거나(404) 키가 안 맞거나 연결이 안 되면 예전처럼 자리 프로젝트로 */
+  return p.catch(function (e) {
+    if (e && e.status === 400) throw e;
+    teamDown = true; warn('팀 서버 연결 안 됨 → 자리 서버로', e && e.message);
+    return req('POST', '/rest/v1/rpc/' + name, body || {}, undefined, false);
+  });
+};
+TP.teamServer = function () { var c = cfg(); return c && c.team && !teamDown ? c.team.url : c ? c.url : null; };
 TP.sel = function (path) { return req('GET', '/rest/v1/' + path); };
 
 /* ===== 이 기기의 사용자 (계정 대신 기기마다 무작위 ID + 비밀값) ===== */
@@ -603,12 +623,18 @@ TP.aiMinutes = function (lines, ctx) {
   var c = cfg();
   var text = lines.map(function (l) { return '[' + l.t + '] ' + l.text; }).join('\n');
   if (!c || !text.trim()) return Promise.resolve(ruleMinutes(lines, ctx));
-  var ac = window.AbortController ? new AbortController() : null, to = ac ? setTimeout(function () { ac.abort(); }, 60000) : null;
-  return fetch(c.url + '/functions/v1/minutes-ai', {
-    method: 'POST', signal: ac ? ac.signal : undefined,
-    headers: { apikey: c.key, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ text: text.slice(-40000), members: ['나 (' + TP.myName() + ')'].concat((ctx && ctx.members) || []), today: TP.ymd(0), now: TP.hm() })
-  }).then(function (r) { clearTimeout(to); return r.ok ? r.json() : r.text().then(function (t) { throw new Error(r.status + ' ' + t.slice(0, 120)); }); })
+  var payload = JSON.stringify({ text: text.slice(-40000), members: ['나 (' + TP.myName() + ')'].concat((ctx && ctx.members) || []), today: TP.ymd(0), now: TP.hm() });
+  var bases = c.team ? [c.team, c] : [c];
+  function at(i) {
+    var ac = window.AbortController ? new AbortController() : null, to = ac ? setTimeout(function () { ac.abort(); }, 60000) : null;
+    return fetch(bases[i].url + '/functions/v1/minutes-ai', {
+      method: 'POST', signal: ac ? ac.signal : undefined,
+      headers: { apikey: bases[i].key, 'Content-Type': 'application/json' }, body: payload
+    }).then(function (r) { clearTimeout(to); return r.ok ? r.json() : r.text().then(function (t) { throw new Error(r.status + ' ' + t.slice(0, 120)); }); },
+      function (e) { clearTimeout(to); throw e; })
+      .catch(function (e) { if (i + 1 < bases.length) return at(i + 1); throw e; });
+  }
+  return at(0)
     .then(function (j) { if (!j || j.error) throw new Error((j && j.error) || '빈 응답'); return cleanAi(j, ctx); })
     .catch(function (e) { warn('AI 정리 실패 → 규칙으로 정리', e.message); var r = ruleMinutes(lines, ctx); r.aiError = String(e.message || e); return r; });
 };
